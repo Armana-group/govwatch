@@ -27,12 +27,14 @@ type Worker struct {
 // for operator reconciliation instead of permitting a duplicate send.
 func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error) {
 	const interval = 2 * time.Second
-	if _, err := w.Store.QueueNotifications(ctx, w.Network, w.Destination, 1000); err != nil {
-		return interval, unlessBusy(err)
+	n, err := w.claim(ctx, now)
+	if store.IsBusy(err) {
+		// Nothing has been claimed or sent, so the next step tries again.
+		slog.Warn("database busy, trying again next step")
+		return interval, nil
 	}
-	n, err := w.Store.ClaimNotification(ctx, w.Network, w.Destination, now)
 	if err != nil || n == nil {
-		return interval, unlessBusy(err)
+		return interval, err
 	}
 	result := w.Sender.Send(ctx, n.Destination, n.Text)
 	state := result.State
@@ -58,7 +60,10 @@ func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error)
 	err = w.Store.FinishNotification(finishCtx, n.ID, state, result.MessageID, retryAt)
 	for store.IsBusy(err) && finishCtx.Err() == nil {
 		// Writing down an outcome is not a second send, so it is repeated
-		// until the database frees up or the time runs out.
+		// until the database frees up or the time runs out. Each attempt
+		// already waits the store's lock timeout; the pause only keeps
+		// this from spinning should an attempt ever return at once.
+		time.Sleep(100 * time.Millisecond)
 		err = w.Store.FinishNotification(finishCtx, n.ID, state, result.MessageID, retryAt)
 	}
 	if err != nil {
@@ -72,18 +77,19 @@ func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error)
 	return wait, nil
 }
 
-// finishTimeout bounds how long a delivered notice's outcome may wait for a
-// busy database: several of the store's own lock waits.
+// finishTimeout is how long new attempts to record a delivered notice's
+// outcome are started against a busy database: several of the store's own
+// lock waits. An attempt under way is not cut short, so the last one can end
+// one lock wait later.
 const finishTimeout = 30 * time.Second
 
-// unlessBusy turns a busy database into "nothing to do this step". Nothing has
-// been claimed or sent at that point, so the next step tries again.
-func unlessBusy(err error) error {
-	if store.IsBusy(err) {
-		slog.Warn("database busy, trying again next step")
-		return nil
+// claim collects confirmed history into the outbox and claims at most one due
+// notification. Both parts are atomic and neither sends anything.
+func (w *Worker) claim(ctx context.Context, now time.Time) (*store.Notification, error) {
+	if _, err := w.Store.QueueNotifications(ctx, w.Network, w.Destination, 1000); err != nil {
+		return nil, err
 	}
-	return err
+	return w.Store.ClaimNotification(ctx, w.Network, w.Destination, now)
 }
 
 func (w *Worker) Run(ctx context.Context) error {

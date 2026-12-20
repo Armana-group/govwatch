@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,7 +125,8 @@ func TestWorkerRetryDeadlineStartsWhenResponseArrives(t *testing.T) {
 }
 
 // lockDatabase takes SQLite's single write lock the way another process would
-// (the collector, re-applying blocks after a reorg) and returns its release.
+// (the collector, re-applying blocks after a reorg) and returns its release,
+// which also runs when the test ends.
 func lockDatabase(t *testing.T, path string) func() {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)
@@ -135,10 +137,10 @@ func lockDatabase(t *testing.T, path string) func() {
 	if _, err := db.Exec("BEGIN IMMEDIATE"); err != nil {
 		t.Fatal(err)
 	}
-	return func() {
-		db.Exec("ROLLBACK")
-		db.Close()
-	}
+	var once sync.Once
+	release := func() { once.Do(func() { db.Close() }) } // closing rolls the open transaction back
+	t.Cleanup(release)
+	return release
 }
 
 type lockingSender struct {

@@ -31,20 +31,28 @@ type Store struct{ db *sql.DB }
 
 // Open opens or creates the database at path and applies the schema.
 func Open(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("store: empty database path")
+	}
+	// Per-connection settings go in the DSN so that a connection database/sql
+	// opens later has them too.
+	//
 	// Every transaction here writes, and most read first. Taking the write
-	// lock at BEGIN lets one wait its turn (busy_timeout below); a deferred
+	// lock at BEGIN lets one wait its turn (the busy timeout); a deferred
 	// transaction that reads and then finds the database changed by another
 	// process fails at once, without waiting.
-	db, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", path+sep+"_txlock=immediate&_busy_timeout=5000&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	for _, pragma := range []string{"PRAGMA journal_mode = WAL", "PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000"} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("store: %s: %w", pragma, err)
-		}
+	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: journal mode: %w", err)
 	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
