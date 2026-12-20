@@ -7,10 +7,12 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema.sql
@@ -151,6 +153,15 @@ func schemaTable(schema, name string) string {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// IsBusy reports whether err is SQLite giving up on a lock that another
+// connection holds. The collector and the notifier are separate processes on
+// one file with a single write lock, so this is contention, not damage: the
+// statement or transaction that failed changed nothing and can be run again.
+func IsBusy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
+}
 
 type Cursor struct {
 	Height  uint64

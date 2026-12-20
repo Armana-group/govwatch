@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,7 +28,12 @@ func (f *fakeSender) Send(_ context.Context, dest, text string) telegram.Result 
 
 func queuedStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	return queuedStoreAt(t, filepath.Join(t.TempDir(), "test.db"))
+}
+
+func queuedStoreAt(t *testing.T, path string) *store.Store {
+	t.Helper()
+	s, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,5 +120,84 @@ func TestWorkerRetryDeadlineStartsWhenResponseArrives(t *testing.T) {
 	}
 	if sender.calls != 1 {
 		t.Fatalf("retry delay expired before response: %d sends", sender.calls)
+	}
+}
+
+// lockDatabase takes SQLite's single write lock the way another process would
+// (the collector, re-applying blocks after a reorg) and returns its release.
+func lockDatabase(t *testing.T, path string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		db.Exec("ROLLBACK")
+		db.Close()
+	}
+}
+
+type lockingSender struct {
+	fakeSender
+	onSend func()
+}
+
+func (l *lockingSender) Send(ctx context.Context, dest, text string) telegram.Result {
+	l.onSend()
+	return l.fakeSender.Send(ctx, dest, text)
+}
+
+// Before anything is claimed or sent, a busy database only delays the step.
+func TestWorkerWaitsOutABusyDatabaseBeforeSending(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "test.db")
+	s := queuedStoreAt(t, path)
+	sender := &fakeSender{result: telegram.Result{State: "sent", MessageID: 42}}
+	w := Worker{Store: s, Sender: sender, Network: "mainnet", Destination: "-100123"}
+	release := lockDatabase(t, path)
+	if _, err := w.Step(context.Background(), time.Now()); err != nil {
+		t.Fatalf("a busy database must not stop the worker: %v", err)
+	}
+	if sender.calls != 0 {
+		t.Fatalf("sent %d messages while the database was locked", sender.calls)
+	}
+	release()
+	if _, err := w.Step(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := s.NotificationCounts(context.Background(), "mainnet", "-100123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender.calls != 1 || counts["sent"] != 1 {
+		t.Fatalf("calls=%d counts=%v", sender.calls, counts)
+	}
+}
+
+// After a send, the outcome must reach the database even if it is busy for
+// longer than one lock wait: a lost outcome strands the notice as 'sending'.
+func TestWorkerRecordsOutcomeOnceABusyDatabaseFrees(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "test.db")
+	s := queuedStoreAt(t, path)
+	sender := &lockingSender{fakeSender: fakeSender{result: telegram.Result{State: "sent", MessageID: 42}}}
+	sender.onSend = func() {
+		release := lockDatabase(t, path)
+		time.AfterFunc(6*time.Second, release) // longer than the store's 5 s lock wait
+	}
+	w := Worker{Store: s, Sender: sender, Network: "mainnet", Destination: "-100123"}
+	if _, err := w.Step(context.Background(), time.Now()); err != nil {
+		t.Fatalf("the outcome of a delivered notice was not recorded: %v", err)
+	}
+	counts, err := s.NotificationCounts(context.Background(), "mainnet", "-100123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender.calls != 1 || counts["sent"] != 1 || counts["sending"] != 0 {
+		t.Fatalf("calls=%d counts=%v", sender.calls, counts)
 	}
 }

@@ -28,11 +28,11 @@ type Worker struct {
 func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error) {
 	const interval = 2 * time.Second
 	if _, err := w.Store.QueueNotifications(ctx, w.Network, w.Destination, 1000); err != nil {
-		return interval, err
+		return interval, unlessBusy(err)
 	}
 	n, err := w.Store.ClaimNotification(ctx, w.Network, w.Destination, now)
 	if err != nil || n == nil {
-		return interval, err
+		return interval, unlessBusy(err)
 	}
 	result := w.Sender.Send(ctx, n.Destination, n.Text)
 	state := result.State
@@ -53,9 +53,15 @@ func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error)
 	}
 	// Persist an observed provider outcome even if shutdown cancelled the HTTP
 	// context. Failure to persist leaves the claim intact and must not resend.
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
-	if err := w.Store.FinishNotification(finishCtx, n.ID, state, result.MessageID, retryAt); err != nil {
+	err = w.Store.FinishNotification(finishCtx, n.ID, state, result.MessageID, retryAt)
+	for store.IsBusy(err) && finishCtx.Err() == nil {
+		// Writing down an outcome is not a second send, so it is repeated
+		// until the database frees up or the time runs out.
+		err = w.Store.FinishNotification(finishCtx, n.ID, state, result.MessageID, retryAt)
+	}
+	if err != nil {
 		return wait, fmt.Errorf("notification %d: persist result: %w", n.ID, err)
 	}
 	if state == "failed" || state == "uncertain" {
@@ -64,6 +70,20 @@ func (w *Worker) Step(ctx context.Context, now time.Time) (time.Duration, error)
 		slog.Info("notification delivery", "id", n.ID, "state", state)
 	}
 	return wait, nil
+}
+
+// finishTimeout bounds how long a delivered notice's outcome may wait for a
+// busy database: several of the store's own lock waits.
+const finishTimeout = 30 * time.Second
+
+// unlessBusy turns a busy database into "nothing to do this step". Nothing has
+// been claimed or sent at that point, so the next step tries again.
+func unlessBusy(err error) error {
+	if store.IsBusy(err) {
+		slog.Warn("database busy, trying again next step")
+		return nil
+	}
+	return err
 }
 
 func (w *Worker) Run(ctx context.Context) error {

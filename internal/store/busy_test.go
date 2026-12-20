@@ -1,0 +1,47 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+)
+
+// twoHandles opens one database file twice, as the collector and the notifier
+// processes do. The second handle gives up on a held lock after 50 ms.
+func twoHandles(t *testing.T) (*Store, *Store) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.db")
+	var out [2]*Store
+	for i := range out {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		out[i] = s
+	}
+	if _, err := out[1].db.Exec("PRAGMA busy_timeout = 50"); err != nil {
+		t.Fatal(err)
+	}
+	return out[0], out[1]
+}
+
+func TestIsBusyRecognizesAHeldWriteLock(t *testing.T) {
+	holder, waiter := twoHandles(t)
+	initNotices(t, waiter, 1)
+	if _, err := holder.db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer holder.db.Exec("ROLLBACK")
+	_, err := waiter.QueueNotifications(ctx, "mainnet", "-100", 1000)
+	if !IsBusy(err) {
+		t.Fatalf("want a busy error, got %v", err)
+	}
+	if !IsBusy(fmt.Errorf("wrapped: %w", err)) {
+		t.Fatal("a wrapped busy error must still count as busy")
+	}
+	if IsBusy(nil) || IsBusy(errors.New("database is locked")) {
+		t.Fatal("nil and unrelated errors are not busy")
+	}
+}
