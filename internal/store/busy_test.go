@@ -45,3 +45,18 @@ func TestIsBusyRecognizesAHeldWriteLock(t *testing.T) {
 		t.Fatal("nil and unrelated errors are not busy")
 	}
 }
+
+// A transaction that reads first and writes later can not wait for the lock
+// when it comes to write: SQLite fails it at once if another connection wrote
+// in between. Taking the write lock at BEGIN makes it wait its turn instead.
+func TestWriteTransactionsTakeTheLockAtBegin(t *testing.T) {
+	holder, waiter := twoHandles(t)
+	tx, err := holder.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := waiter.db.Exec("UPDATE cursor SET height = height"); !IsBusy(err) {
+		t.Fatalf("an open write transaction must already hold the write lock; the other writer got %v", err)
+	}
+}

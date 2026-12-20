@@ -31,7 +31,11 @@ type Store struct{ db *sql.DB }
 
 // Open opens or creates the database at path and applies the schema.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// Every transaction here writes, and most read first. Taking the write
+	// lock at BEGIN lets one wait its turn (busy_timeout below); a deferred
+	// transaction that reads and then finds the database changed by another
+	// process fails at once, without waiting.
+	db, err := sql.Open("sqlite", path+"?_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
